@@ -1,0 +1,316 @@
+"""LangGraph StateGraph definition for the coding agent."""
+from typing import TypedDict, Optional, Annotated
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+import operator
+import os
+from dotenv import load_dotenv
+
+from agent.prompts import PLANNER_SYSTEM_PROMPT, CODER_SYSTEM_PROMPT
+from agent.tools import AGENT_TOOLS
+
+load_dotenv()
+
+
+class AgentState(TypedDict):
+    """State definition for the coding agent."""
+    messages: Annotated[list, operator.add]  # List of LangChain messages
+    plan: str  # The current plan
+    files_changed: list[str]  # List of files that have been modified
+    visual_preview: Optional[dict]  # Screenshot data if available
+    session_id: str  # Session identifier for sandbox management
+    needs_review: bool  # Flag to trigger human review
+    github_pat: Optional[str]  # Decrypted GitHub PAT (passed from webhook)
+    repo_url: Optional[str]  # Repository URL to work on
+    iteration_count: int  # Track number of coder iterations
+
+
+def planner_node(state: AgentState) -> AgentState:
+    """
+    Planning node - analyzes the user request and creates a technical plan.
+    
+    Args:
+        state: Current agent state
+        
+    Returns:
+        Updated agent state with plan
+    """
+    print("📋 Planning phase...")
+    
+    # Initialize Gemini model
+    api_key = os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise ValueError("GOOGLE_API_KEY not found in environment variables")
+    
+    model = ChatGoogleGenerativeAI(
+        model="gemini-3-pro-preview",
+        google_api_key=api_key,
+        temperature=0.3
+    )
+    
+    # Create messages for planning
+    planning_messages = [
+        SystemMessage(content=PLANNER_SYSTEM_PROMPT),
+        *state["messages"]
+    ]
+    
+    # Get plan from LLM
+    response = model.invoke(planning_messages)
+    plan = response.content
+    
+    print(f"✅ Plan created:\n{plan}\n")
+    
+    # Update state
+    return {
+        "messages": [AIMessage(content=f"**Plan Generated:**\n{plan}")],
+        "plan": plan,
+        "files_changed": state.get("files_changed", []),
+        "visual_preview": state.get("visual_preview"),
+        "session_id": state.get("session_id", "default"),
+        "needs_review": False,
+        "github_pat": state.get("github_pat"),
+        "repo_url": state.get("repo_url"),
+        "iteration_count": 0
+    }
+
+
+def coder_node(state: AgentState) -> AgentState:
+    """
+    Coding node - implements the plan using available tools.
+    
+    Args:
+        state: Current agent state
+        
+    Returns:
+        Updated agent state with results
+    """
+    print("💻 Coding phase...")
+    
+    # Initialize Gemini model with tools
+    api_key = os.getenv("GOOGLE_API_KEY")
+    model = ChatGoogleGenerativeAI(
+        model="gemini-3-pro-preview",
+        google_api_key=api_key,
+        temperature=0.1
+    )
+    
+    # Bind tools to the model
+    model_with_tools = model.bind_tools(AGENT_TOOLS)
+    
+    # Create messages for coding
+    coding_messages = [
+        SystemMessage(content=CODER_SYSTEM_PROMPT),
+        SystemMessage(content=f"**Current Plan:**\n{state['plan']}"),
+        *state["messages"]
+    ]
+    
+    # Get response from LLM with tools
+    response = model_with_tools.invoke(coding_messages)
+    
+    # Increment iteration count
+    iteration_count = state.get("iteration_count", 0) + 1
+    
+    # Check if agent indicates completion or needs help
+    content = response.content.lower() if response.content else ""
+    needs_review = (
+        "i am done" in content or 
+        "i need help" in content or
+        "task complete" in content or
+        "finished" in content or
+        iteration_count >= 5  # Safety: stop after 5 iterations
+    )
+    
+    # Log tool calls if any
+    if hasattr(response, 'tool_calls') and response.tool_calls:
+        print(f"🔧 Tool calls requested: {len(response.tool_calls)}")
+        for tool_call in response.tool_calls:
+            print(f"  - {tool_call.get('name', 'unknown')}")
+    
+    # Extract any file changes mentioned (simple heuristic)
+    files_changed = state.get("files_changed", [])
+    # TODO: Parse tool calls to extract actual files modified
+    
+    # Extract visual preview if capture_screenshot was called
+    visual_preview = state.get("visual_preview")
+    # TODO: Extract screenshot data from tool calls
+    
+    print(f"✅ Coder response received (needs_review: {needs_review}, iteration: {iteration_count})\n")
+    
+    return {
+        "messages": [response],
+        "plan": state["plan"],
+        "files_changed": files_changed,
+        "visual_preview": visual_preview,
+        "session_id": state.get("session_id", "default"),
+        "needs_review": needs_review,
+        "github_pat": state.get("github_pat"),
+        "repo_url": state.get("repo_url"),
+        "iteration_count": iteration_count
+    }
+
+
+def human_review_node(state: AgentState) -> AgentState:
+    """
+    Human review node - pauses for human feedback.
+    
+    This is a dummy node that acts as a pause point. In production,
+    this would integrate with the Telegram bot to get user input.
+    
+    Args:
+        state: Current agent state
+        
+    Returns:
+        Updated agent state
+    """
+    print("👤 Waiting for human review...")
+    print(f"Files changed: {state.get('files_changed', [])}")
+    
+    if state.get("visual_preview"):
+        print("📸 Visual preview available")
+    
+    # In production, this would wait for Telegram message
+    # For now, just pass through
+    return {
+        "messages": [SystemMessage(content="Awaiting human review...")],
+        "plan": state["plan"],
+        "files_changed": state.get("files_changed", []),
+        "visual_preview": state.get("visual_preview"),
+        "session_id": state.get("session_id", "default"),
+        "needs_review": True,
+        "github_pat": state.get("github_pat"),
+        "repo_url": state.get("repo_url"),
+        "iteration_count": state.get("iteration_count", 0)
+    }
+
+
+def should_continue_to_review(state: AgentState) -> str:
+    """
+    Conditional edge function to determine if we should go to review.
+    
+    Args:
+        state: Current agent state
+        
+    Returns:
+        str: Next node name ("human_review" or "continue")
+    """
+    if state.get("needs_review", False):
+        return "human_review"
+    return "continue"
+
+
+def should_continue_from_review(state: AgentState) -> str:
+    """
+    Conditional edge function after human review.
+    
+    Args:
+        state: Current agent state
+        
+    Returns:
+        str: Next node name ("coder" or "end")
+    """
+    # In production, this would check the human's response
+    # For now, default to ending
+    # TODO: Integrate with Telegram to get user input
+    
+    # Check last message for approval/rejection
+    if state["messages"]:
+        last_msg = state["messages"][-1].content.lower()
+        if "approve" in last_msg:
+            return "end"
+        elif "reject" in last_msg:
+            return "coder"
+    
+    return "end"
+
+
+def create_agent_graph():
+    """
+    Create and compile the LangGraph StateGraph for the coding agent.
+    
+    Returns:
+        Compiled StateGraph with checkpointing
+    """
+    # Initialize the state graph
+    workflow = StateGraph(AgentState)
+    
+    # Add nodes
+    workflow.add_node("planner", planner_node)
+    workflow.add_node("coder", coder_node)
+    workflow.add_node("human_review", human_review_node)
+    
+    # Set entry point
+    workflow.set_entry_point("planner")
+    
+    # Add edges
+    workflow.add_edge("planner", "coder")
+    
+    # Conditional edge from coder
+    workflow.add_conditional_edges(
+        "coder",
+        should_continue_to_review,
+        {
+            "human_review": "human_review",
+            "continue": "coder"  # Continue coding if not done
+        }
+    )
+    
+    # Conditional edge from human review
+    workflow.add_conditional_edges(
+        "human_review",
+        should_continue_from_review,
+        {
+            "coder": "coder",  # Back to coding if rejected
+            "end": END  # Finish if approved
+        }
+    )
+    
+    # Initialize in-memory checkpointer for persistence
+    memory = MemorySaver()
+    
+    # Compile graph with checkpointer and increased recursion limit
+    app = workflow.compile(
+        checkpointer=memory,
+        debug=False
+    )
+    
+    print("✅ Agent graph compiled with memory persistence")
+    
+    return app
+
+
+# Create the default agent graph instance
+agent_graph = create_agent_graph()
+
+
+async def run_agent(user_message: str, session_id: str = "default") -> dict:
+    """
+    Run the agent with a user message.
+    
+    Args:
+        user_message: User's request
+        session_id: Session identifier
+        
+    Returns:
+        dict: Final state of the agent
+    """
+    initial_state = {
+        "messages": [HumanMessage(content=user_message)],
+        "plan": "",
+        "files_changed": [],
+        "visual_preview": None,
+        "session_id": session_id,
+        "needs_review": False,
+        "github_pat": None,  # Will be set by webhook
+        "repo_url": None,  # Will be set by webhook
+        "iteration_count": 0
+    }
+    
+    # Configure thread for checkpointing
+    config = {"configurable": {"thread_id": session_id}}
+    
+    # Run the graph
+    final_state = await agent_graph.ainvoke(initial_state, config)
+    
+    return final_state

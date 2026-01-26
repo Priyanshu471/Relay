@@ -1,0 +1,28 @@
+# Web Framework
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+
+# Database
+sqlalchemy>=2.0.0
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Telegram Bot
+python-telegram-bot>=20.0
+
+# AI Agent Framework
+langgraph>=0.0.20
+langchain>=0.1.0
+langchain-google-genai>=0.0.6
+langchain-core>=0.1.0
+
+# Sandbox Environment
+e2b-code-interpreter>=0.0.9
+
+# Utilities
+python-dotenv>=1.0.0
+cryptography>=42.0.0
+aiofiles>=23.0.0
+
+# Playwright (for screenshots)
+playwright>=1.40.0
